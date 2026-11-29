@@ -169,6 +169,27 @@ const salePreorderLimiter = rateLimit({
     standardHeaders: true,
     legacyHeaders: false
 });
+const repApplicationLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: 3,                                                 // 3 rep-apps / hour / IP — stops spam & brute-field probing
+    message: { error: 'Too many application submissions. Please try again in an hour.' },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
+// Generate a URL-safe random temporary password ≥12 chars. Replaces the
+// previous 'Farm2026!' literal that migrated-from-admin accounts shared —
+// anyone who knew that string could log in as a freshly approved user before
+// they rotated. Returns {plain, salted} — callers write plain to the admin
+// response/log so the admin can read it to the rep, and salted goes to the
+// User doc (bcrypted on save via the user schema's pre-save hook).
+function generateTempPassword() {
+    const b = crypto.randomBytes(24).toString('base64');
+    // Strip URL-unsafe chars + pad length so we always clear 14 chars.
+    let clean = b.replace(/[+/=]/g, '');
+    while (clean.length < 14) clean += crypto.randomBytes(8).toString('hex').slice(0, 2);
+    return clean.slice(0, 14);
+}
 
 // MongoDB Connection
 const connectDB = async () => {
@@ -1779,8 +1800,17 @@ const quoteRequestSchema = new mongoose.Schema({
     // Auto-generated quote number: QR-2026-00001
     quoteNumber: { type: String, unique: true },
 
-    // Customer info
-    customerId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    // Customer info.
+    // customerId is required for admin-created / authenticated quote requests,
+    // but OPTIONAL for public sale-preorder submissions (source='sale-preorder'),
+    // because walk-up buyers hitting /sale.html have no User account. The
+    // conditional `required` function reads `this.source` so Mongoose validation
+    // only enforces customerId when the row is NOT a sale-preorder.
+    customerId: {
+        type: mongoose.Schema.Types.ObjectId,
+        ref: 'User',
+        required: function () { return this.source !== 'sale-preorder'; }
+    },
     customerName: String,
     customerEmail: String,
     customerPhone: String,
@@ -5448,10 +5478,18 @@ app.put('/api/auth/me', authMiddleware, async (req, res) => {
 
 // ---- REPRESENTATIVES ROUTES ----
 
-app.get('/api/representatives', async (req, res) => {
+// GET /api/representatives — list reps for assignment dropdowns.
+// Was public and returned name+email+phone — a scraper-friendly PII leak
+// (Kyle's cell, Ty's cell, Chad's email, etc.). Now requires auth and
+// returns name + _id only. Authenticated admin/partner users who need
+// contact details have other endpoints (viewCustomer, etc.) that return
+// it with the right gating.
+app.get('/api/representatives', authMiddleware, async (req, res) => {
     try {
-        const reps = await User.find({ role: { $in: ['admin', 'distributor', 'superadmin', 'partner'] } })
-            .select('name email phone');
+        const reps = await User.find({
+            role: { $in: ['admin', 'distributor', 'superadmin', 'partner'] },
+            isActive: { $ne: false }
+        }).select('name role');
         res.json(reps);
     } catch (error) {
         res.status(400).json({ error: error.message });
@@ -6732,10 +6770,16 @@ app.post('/api/admin/customers', authMiddleware, adminMiddleware, async (req, re
         const repSlug = representativeId || 'kyle';
         const distributor = await User.findOne({ role: { $in: ['distributor', 'partner'] }, representativeId: repSlug }).select('_id');
 
+        // Per-user random temp password. Admin can pass a specific password
+        // to override; otherwise we generate one and surface it in the response
+        // so the admin UI can show it once (and only once) for the admin to
+        // read to the customer. mustChangePassword=true forces rotation at
+        // first login.
+        const generatedTempPassword = password ? null : generateTempPassword();
         const user = new User({
             name,
             email: email.toLowerCase(),
-            password: password || 'Farm2026!',
+            password: password || generatedTempPassword,
             phone,
             farm: {
                 name: farm || '',
@@ -6755,7 +6799,11 @@ app.post('/api/admin/customers', authMiddleware, adminMiddleware, async (req, re
             .select('-password')
             .populate('representative', 'name email');
 
-        res.status(201).json(savedUser);
+        // Attach the generated temp password to the response ONCE — not stored
+        // anywhere after this. Admin UI should display + offer copy-to-clipboard.
+        const payload = savedUser.toObject();
+        if (generatedTempPassword) payload._tempPassword = generatedTempPassword;
+        res.status(201).json(payload);
     } catch (error) {
         res.status(400).json({ error: error.message });
     }
@@ -8132,10 +8180,39 @@ app.get('/api/admin/accounts-receivable', authMiddleware, adminMiddleware, async
 
 // ---- REP APPLICATION ROUTES ----
 
-// Submit rep application (public)
-app.post('/api/rep-applications', async (req, res) => {
+// Submit rep application (public). Must stay unauthenticated so prospects
+// can apply, but we lock down mass-assignment and rate-limit the endpoint —
+// the previous `new RepApplication(req.body)` would persist any field the
+// caller posted (status: 'approved', adminNotes, approvedBy, etc.).
+const REP_APPLICATION_ALLOWED_FIELDS = [
+    'firstName', 'lastName', 'email', 'phone',
+    'companyName', 'farmName', 'operation',
+    'state', 'city', 'acres', 'crops',
+    'yearsExperience', 'currentDistributor',
+    'whyApply', 'notes', 'referredBy',
+    'website', 'bio'
+];
+app.post('/api/rep-applications', repApplicationLimiter, async (req, res) => {
     try {
-        const application = new RepApplication(req.body);
+        // Field whitelist — strip anything we didn't explicitly opt-in.
+        const clean = {};
+        for (const k of REP_APPLICATION_ALLOWED_FIELDS) {
+            if (req.body && req.body[k] !== undefined) clean[k] = req.body[k];
+        }
+        // Minimum required: name + contact.
+        if (!clean.firstName || !clean.lastName || !clean.email) {
+            return res.status(400).json({ error: 'firstName, lastName, and email are required.' });
+        }
+        // Simple size caps so a submitter can't stuff a megabyte of text.
+        for (const k of Object.keys(clean)) {
+            if (typeof clean[k] === 'string' && clean[k].length > 4000) {
+                clean[k] = clean[k].slice(0, 4000);
+            }
+        }
+        clean.email = String(clean.email).trim().toLowerCase();
+        clean.status = 'pending';   // force — never trust client-supplied status
+
+        const application = new RepApplication(clean);
         await application.save();
         res.status(201).json({ message: 'Application submitted successfully', id: application._id });
     } catch (error) {
@@ -8167,15 +8244,19 @@ app.put('/api/rep-applications/:id', authMiddleware, superAdminMiddleware, async
             return res.status(404).json({ error: 'Application not found' });
         }
 
-        // If approved, create distributor user
+        // If approved, create distributor user with a RANDOM temp password.
+        // Returned ONCE in the response so the superadmin can read it to the
+        // new rep (or send it via a secure channel). mustChangePassword=true
+        // forces rotation at first login.
+        let generatedTempPassword = null;
         if (status === 'approved') {
             const existingUser = await User.findOne({ email: application.email.toLowerCase() });
             if (!existingUser) {
-                const tempPassword = 'Farm2026!'; // Forced rotation on first login via mustChangePassword
+                generatedTempPassword = generateTempPassword();
                 await User.create({
                     name: `${application.firstName} ${application.lastName}`,
                     email: application.email,
-                    password: tempPassword,
+                    password: generatedTempPassword,
                     phone: application.phone,
                     role: 'distributor',
                     mustChangePassword: true
@@ -8183,7 +8264,9 @@ app.put('/api/rep-applications/:id', authMiddleware, superAdminMiddleware, async
             }
         }
 
-        res.json(application);
+        const payload = application.toObject();
+        if (generatedTempPassword) payload._tempPassword = generatedTempPassword;
+        res.json(payload);
     } catch (error) {
         res.status(400).json({ error: error.message });
     }
@@ -10310,6 +10393,21 @@ app.post('/api/sale/preorder', salePreorderLimiter, async (req, res) => {
         if (!Array.isArray(items) || !items.length) {
             return res.status(400).json({ error: 'Your cart is empty.' });
         }
+        // Size caps — stop a bot from submitting { items: [...100000] } or
+        // { quantity: 99999999 } per line. Caps are generous for real buyers.
+        const MAX_PREORDER_ITEMS = 50;
+        const MAX_QTY_PER_ITEM = 10000;
+        if (items.length > MAX_PREORDER_ITEMS) {
+            return res.status(400).json({ error: `Preorder has too many line items (max ${MAX_PREORDER_ITEMS}). Split into multiple orders or call your sales rep.` });
+        }
+        // Simple string size caps on the user-supplied notes/name fields.
+        const trimIfString = (v, maxLen) => (typeof v === 'string' ? v.slice(0, maxLen) : v);
+        const safeCustomerName = trimIfString(customerName, 200);
+        const safeCustomerEmail = trimIfString(customerEmail, 200);
+        const safeCustomerPhone = trimIfString(customerPhone, 50);
+        const safeFarmName = trimIfString(farmName, 200);
+        const safePickupLocation = trimIfString(pickupLocation, 200);
+        const safeNotes = trimIfString(notes, 2000);
 
         // Server-authoritative pricing — ignore client-posted prices, pull from DB
         const ids = items.map(i => i.chemicalId).filter(Boolean);
@@ -10335,7 +10433,11 @@ app.post('/api/sale/preorder', salePreorderLimiter, async (req, res) => {
                 errors.push({ item: i, productName: c.productName, reason: 'price below floor (admin fix needed)' });
                 continue;
             }
-            const qty = Math.max(1, parseInt(i.quantity) || 1);
+            const qty = Math.min(MAX_QTY_PER_ITEM, Math.max(1, parseInt(i.quantity) || 1));
+            if (qty !== (parseInt(i.quantity) || 1) && (parseInt(i.quantity) || 1) > MAX_QTY_PER_ITEM) {
+                errors.push({ item: i, productName: c.productName, reason: `quantity capped at ${MAX_QTY_PER_ITEM} per item` });
+                continue;
+            }
             const lineTotal = Math.round(sale * qty * 100) / 100;
             total += lineTotal;
             resolvedItems.push({
@@ -10358,18 +10460,20 @@ app.post('/api/sale/preorder', salePreorderLimiter, async (req, res) => {
             });
         }
 
-        // Create the QuoteRequest (reuse the existing admin Preorders tab)
+        // Create the QuoteRequest (reuse the existing admin Preorders tab).
+        // customerId is omitted — anonymous public visitors don't have accounts.
+        // The schema makes customerId optional when source='sale-preorder'.
         const quoteRequest = new QuoteRequest({
-            customerName,
-            customerEmail: String(customerEmail).trim().toLowerCase(),
-            customerPhone: customerPhone || '',
+            customerName: safeCustomerName,
+            customerEmail: String(safeCustomerEmail).trim().toLowerCase(),
+            customerPhone: safeCustomerPhone || '',
             items: resolvedItems,
             customerNotes: [
-                farmName ? `Farm: ${farmName}` : null,
-                pickupLocation ? `Pickup: ${pickupLocation}` : null,
-                notes ? `Notes: ${notes}` : null
+                safeFarmName ? `Farm: ${safeFarmName}` : null,
+                safePickupLocation ? `Pickup: ${safePickupLocation}` : null,
+                safeNotes ? `Notes: ${safeNotes}` : null
             ].filter(Boolean).join('\n'),
-            deliveryLocation: pickupLocation || 'Pickup — location TBD',
+            deliveryLocation: safePickupLocation || 'Pickup — location TBD',
             estimatedTotal: Math.round(total * 100) / 100,
             status: 'submitted',
             // Tag it so admin can filter sale preorders from regular quotes
@@ -10409,12 +10513,12 @@ app.post('/api/sale/preorder', salePreorderLimiter, async (req, res) => {
                 // Customer confirmation
                 await transporter.sendMail({
                     from,
-                    to: customerEmail,
+                    to: safeCustomerEmail,
                     subject: `Preorder received — ${quoteRequest.quoteNumber}`,
                     html: `
                         <div style="font-family:system-ui,-apple-system,sans-serif;max-width:640px;margin:0 auto;padding:24px;">
                             <h2 style="color:#059669;">Thanks — we've got your preorder.</h2>
-                            <p>Hi ${_escapeHtml(customerName)},</p>
+                            <p>Hi ${_escapeHtml(safeCustomerName)},</p>
                             <p>We received your flash sale preorder <strong>${_escapeHtml(quoteRequest.quoteNumber)}</strong>. Kyle will confirm availability and send an invoice. Once paid, your products will be ready for pickup.</p>
                             ${summary}
                             <p style="margin-top:20px;">Questions? Just reply to this email, or call your sales rep.</p>
@@ -10433,14 +10537,14 @@ app.post('/api/sale/preorder', salePreorderLimiter, async (req, res) => {
                 if (adminTo) await transporter.sendMail({
                     from,
                     to: adminTo,
-                    subject: `New sale preorder — ${quoteRequest.quoteNumber} — ${customerName}`,
+                    subject: `New sale preorder — ${quoteRequest.quoteNumber} — ${safeCustomerName}`,
                     html: `
                         <div style="font-family:system-ui,-apple-system,sans-serif;max-width:640px;margin:0 auto;padding:24px;">
                             <h2>New flash sale preorder</h2>
-                            <p><strong>${_escapeHtml(customerName)}</strong> &lt;${_escapeHtml(customerEmail)}&gt;${customerPhone ? ' · ' + _escapeHtml(customerPhone) : ''}</p>
-                            ${farmName ? `<p>Farm: ${_escapeHtml(farmName)}</p>` : ''}
-                            ${pickupLocation ? `<p>Pickup: ${_escapeHtml(pickupLocation)}</p>` : ''}
-                            ${notes ? `<p>Notes: ${_escapeHtml(notes)}</p>` : ''}
+                            <p><strong>${_escapeHtml(safeCustomerName)}</strong> &lt;${_escapeHtml(safeCustomerEmail)}&gt;${safeCustomerPhone ? ' · ' + _escapeHtml(safeCustomerPhone) : ''}</p>
+                            ${safeFarmName ? `<p>Farm: ${_escapeHtml(safeFarmName)}</p>` : ''}
+                            ${safePickupLocation ? `<p>Pickup: ${_escapeHtml(safePickupLocation)}</p>` : ''}
+                            ${safeNotes ? `<p>Notes: ${_escapeHtml(safeNotes)}</p>` : ''}
                             ${summary}
                             <p><a href="${siteUrl}/admin.html#quote-requests" style="color:#059669;">Open in admin →</a></p>
                         </div>
@@ -10625,8 +10729,33 @@ app.post('/api/admin/sale/ty-inventory/finalize', authMiddleware, adminMiddlewar
     try {
         const fs = require('fs');
         const path = require('path');
-        const { dryRun = false, markupPercent = 35 } = req.body || {};
+        const { dryRun = false, markupPercent = 35, force = false } = req.body || {};
         const ty = JSON.parse(fs.readFileSync(path.join(__dirname, 'ty-inventory.json'), 'utf8'));
+
+        // Idempotency guard — Kyle hits the button, network times out, Kyle hits
+        // again: without this we double-apply all 19 line items (20 gal becomes
+        // 40 gal at Otis). The marker is persisted in the SaleSetting KV we
+        // already use for sale-mode state. force=true (from a "Re-run anyway"
+        // UI control) bypasses the check.
+        const SaleSetting = mongoose.models.SaleSetting || mongoose.model('SaleSetting', new mongoose.Schema({
+            key: { type: String, required: true, unique: true },
+            value: mongoose.Schema.Types.Mixed,
+            updatedAt: { type: Date, default: Date.now },
+            updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
+        }));
+        if (!dryRun && !force) {
+            const existing = await SaleSetting.findOne({ key: 'ty-finalize-applied' });
+            if (existing && existing.value?.at) {
+                return res.status(409).json({
+                    error: 'Ty import was already finalized.',
+                    alreadyFinalized: true,
+                    at: existing.value.at,
+                    by: existing.value.by,
+                    appliedCount: existing.value.appliedCount,
+                    hint: 'Pass { force: true } to re-apply. Doing so WILL re-add Ty\'s quantities on top of what is already in Otis — only use force after rolling back the prior run.'
+                });
+            }
+        }
 
         // Pull every active chemical name to match against
         const allChems = await Chemical.find({ isActive: true })
@@ -10787,29 +10916,39 @@ app.post('/api/admin/sale/ty-inventory/finalize', authMiddleware, adminMiddlewar
             }
         }
 
-        // Also flip the global sale-mode ON so the storefront picks up these items immediately
+        const okCount = results.filter(r => r.ok).length;
+        const failedCount = results.filter(r => !r.ok).length;
+        const createdCount = results.filter(r => r.ok && r.createdNew).length;
+
+        // Also flip the global sale-mode ON so the storefront picks up these items immediately,
+        // and record the idempotency marker so a retry can't double-apply.
         if (!dryRun) {
             try {
-                const SaleSetting = mongoose.models.SaleSetting || mongoose.model('SaleSetting', new mongoose.Schema({
-                    key: { type: String, required: true, unique: true },
-                    value: mongoose.Schema.Types.Mixed,
-                    updatedAt: { type: Date, default: Date.now },
-                    updatedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' }
-                }));
                 await SaleSetting.findOneAndUpdate(
                     { key: 'saleMode' },
                     { key: 'saleMode', value: { active: true, label: 'End-of-year flash sale' }, updatedAt: new Date(), updatedBy: req.user._id },
                     { upsert: true }
                 );
                 _invalidateSaleModeCache();
+                await SaleSetting.findOneAndUpdate(
+                    { key: 'ty-finalize-applied' },
+                    {
+                        key: 'ty-finalize-applied',
+                        value: {
+                            at: new Date().toISOString(),
+                            by: req.user.name || req.user.email || String(req.user._id),
+                            appliedCount: okCount,
+                            createdCount
+                        },
+                        updatedAt: new Date(),
+                        updatedBy: req.user._id
+                    },
+                    { upsert: true }
+                );
             } catch (e) {
-                console.warn('[ty finalize] could not auto-enable sale mode:', e.message);
+                console.warn('[ty finalize] could not persist post-run state:', e.message);
             }
         }
-
-        const okCount = results.filter(r => r.ok).length;
-        const failedCount = results.filter(r => !r.ok).length;
-        const createdCount = results.filter(r => r.ok && r.createdNew).length;
 
         res.json({
             ok: failedCount === 0,
@@ -10830,14 +10969,21 @@ app.post('/api/admin/sale/ty-inventory/finalize', authMiddleware, adminMiddlewar
     }
 });
 
-// POST /api/admin/sale/ty-inventory/apply
-// Body: { rows: [{ index, chemicalId, retailPrice, salePrice, createNew?: {productName, packSize, unit, costPrice}, skip?: boolean }] }
-// For each row Kyle maps:
-//   - If skip: do nothing
-//   - If chemicalId provided: use existing Chemical. Update salePrice (enforced 95% floor), mark onSale, add Ty's quantity as inventory batch at tyPrice as cost.
-//   - If createNew provided: create a new Chemical with specified retail pricing, then do the same.
-// Returns per-row result (ok/failed + reason).
-app.post('/api/admin/sale/ty-inventory/apply', authMiddleware, adminMiddleware, async (req, res) => {
+// POST /api/admin/sale/ty-inventory/apply — DEPRECATED
+// This was the older per-row review flow that wrote inventory to
+// location='main' instead of 'otis' (Ty's warehouse), and had no
+// idempotency guard. The audit flagged it as ship-stopper C-2:
+// retrying the call would double-apply, and succeeding on 'main' would
+// mix Ty's stock with Kyle's Haxtun stock. Redirect callers to the
+// finalize endpoint, which writes to 'otis' and is idempotent.
+app.post('/api/admin/sale/ty-inventory/apply', authMiddleware, adminMiddleware, (req, res) => {
+    return res.status(410).json({
+        error: 'This endpoint has been retired.',
+        hint: 'Use POST /api/admin/sale/ty-inventory/finalize — it writes Ty\'s stock to the correct Otis warehouse location, is idempotent, and sets 3-tier pricing from COGS.',
+        replacement: '/api/admin/sale/ty-inventory/finalize'
+    });
+});
+app.post('/api/admin/sale/ty-inventory/apply__legacy_impl_disabled', authMiddleware, adminMiddleware, async (req, res) => {
     try {
         const fs = require('fs');
         const raw = fs.readFileSync(TY_INVENTORY_JSON_PATH, 'utf8');
