@@ -10495,20 +10495,43 @@ app.get('/api/sale/active', async (req, res) => {
             status: 'approved'
         }).select('productName tradeName manufacturer packSize unit sellPrice salePrice saleNote category').lean();
 
-        const formatted = items.map(i => ({
-            id: i._id,
-            productName: i.productName,
-            tradeName: i.tradeName,
-            manufacturer: i.manufacturer,
-            packSize: i.packSize,
-            unit: i.unit,
-            retailPrice: i.sellPrice,
-            salePrice: i.salePrice,
-            discountPercent: i.sellPrice ? Math.round(((i.sellPrice - i.salePrice) / i.sellPrice) * 100 * 10) / 10 : 0,
-            savings: i.sellPrice && i.salePrice ? Math.round((i.sellPrice - i.salePrice) * 100) / 100 : 0,
-            category: i.category,
-            saleNote: i.saleNote
-        }));
+        // Audit finding H fix (2026-11-29): include live quantityAvailable so the
+        // storefront can hide out-of-stock items (or label them backorder) rather
+        // than letting customers add infinite qty to cart and getting a surprise
+        // at Kyle's end. Aggregate across all warehouse locations.
+        const chemIds = items.map(i => i._id);
+        const availByChemical = await Inventory.aggregate([
+            { $match: { chemicalId: { $in: chemIds } } },
+            { $group: {
+                _id: '$chemicalId',
+                totalOnHand: { $sum: '$quantityOnHand' },
+                totalReserved: { $sum: '$quantityReserved' }
+            }}
+        ]);
+        const availMap = new Map(availByChemical.map(a => [
+            String(a._id),
+            Math.max(0, (Number(a.totalOnHand) || 0) - (Number(a.totalReserved) || 0))
+        ]));
+
+        const formatted = items.map(i => {
+            const quantityAvailable = availMap.get(String(i._id)) || 0;
+            return {
+                id: i._id,
+                productName: i.productName,
+                tradeName: i.tradeName,
+                manufacturer: i.manufacturer,
+                packSize: i.packSize,
+                unit: i.unit,
+                retailPrice: i.sellPrice,
+                salePrice: i.salePrice,
+                discountPercent: i.sellPrice ? Math.round(((i.sellPrice - i.salePrice) / i.sellPrice) * 100 * 10) / 10 : 0,
+                savings: i.sellPrice && i.salePrice ? Math.round((i.sellPrice - i.salePrice) * 100) / 100 : 0,
+                category: i.category,
+                saleNote: i.saleNote,
+                quantityAvailable,
+                inStock: quantityAvailable > 0
+            };
+        });
         res.json({ active: true, count: formatted.length, items: formatted });
     } catch (e) {
         res.status(500).json({ error: e.message });
@@ -10569,6 +10592,23 @@ app.post('/api/sale/preorder', salePreorderLimiter, async (req, res) => {
         const chemicals = await Chemical.find({ _id: { $in: ids } });
         const byId = new Map(chemicals.map(c => [String(c._id), c]));
 
+        // Availability per chemical — audit finding H fix: validate the customer
+        // isn't ordering more than we actually have on shelves (summed across
+        // all warehouse locations). Prevents the Flash Sale from being oversold
+        // silently and surfacing only when Kyle tries to invoice.
+        const availByChemical = await Inventory.aggregate([
+            { $match: { chemicalId: { $in: ids.map(id => (typeof id === 'string' ? new mongoose.Types.ObjectId(id) : id)) } } },
+            { $group: {
+                _id: '$chemicalId',
+                totalOnHand: { $sum: '$quantityOnHand' },
+                totalReserved: { $sum: '$quantityReserved' }
+            }}
+        ]);
+        const availMap = new Map(availByChemical.map(a => [
+            String(a._id),
+            Math.max(0, (Number(a.totalOnHand) || 0) - (Number(a.totalReserved) || 0))
+        ]));
+
         const resolvedItems = [];
         let total = 0;
         const errors = [];
@@ -10591,6 +10631,15 @@ app.post('/api/sale/preorder', salePreorderLimiter, async (req, res) => {
             const qty = Math.min(MAX_QTY_PER_ITEM, Math.max(1, parseInt(i.quantity) || 1));
             if (qty !== (parseInt(i.quantity) || 1) && (parseInt(i.quantity) || 1) > MAX_QTY_PER_ITEM) {
                 errors.push({ item: i, productName: c.productName, reason: `quantity capped at ${MAX_QTY_PER_ITEM} per item` });
+                continue;
+            }
+            const available = availMap.get(String(c._id)) || 0;
+            if (qty > available) {
+                errors.push({
+                    item: i, productName: c.productName,
+                    reason: `requested ${qty} but only ${available} ${c.unit || ''} available right now`,
+                    requested: qty, available
+                });
                 continue;
             }
             const lineTotal = Math.round(sale * qty * 100) / 100;
@@ -11023,8 +11072,27 @@ app.post('/api/admin/sale/ty-inventory/finalize', authMiddleware, adminMiddlewar
 
                 await chemical.save();
 
-                // Add Ty's qty to Inventory at Otis location
+                // Add Ty's qty to Inventory at Otis location + write an
+                // InventoryBatch so the lifecycle UI has FIFO trace for Ty's
+                // stock. Audit finding K fix (2026-11-29): without a batch the
+                // "which PO did this come from" column is blank for Ty's
+                // $208k; set `poNumber: TY-HANDOFF-2026-11` as a synthetic
+                // marker so it's obvious in reports. Also set distributorId
+                // to Ty's user id so "Held By" shows Ty instead of Unassigned.
                 if (Inventory) {
+                    // Resolve Ty's distributor user id (best-effort; null if not found).
+                    let tyDistributorId = null;
+                    try {
+                        const tyUser = await User.findOne({
+                            role: { $in: ['distributor', 'partner'] },
+                            $or: [
+                                { representativeId: 'ty' },
+                                { email: /mollohan/i }
+                            ]
+                        }).select('_id').lean();
+                        if (tyUser) tyDistributorId = tyUser._id;
+                    } catch (_) { /* best effort */ }
+
                     let inv = await Inventory.findOne({ chemicalId: chemical._id, location: 'otis' });
                     if (!inv) {
                         inv = new Inventory({
@@ -11037,8 +11105,11 @@ app.post('/api/admin/sale/ty-inventory/finalize', authMiddleware, adminMiddlewar
                             quantityReserved: 0,
                             quantityAvailable: 0,
                             averageCost: 0,
-                            lastCost: 0
+                            lastCost: 0,
+                            distributorId: tyDistributorId
                         });
+                    } else if (!inv.distributorId && tyDistributorId) {
+                        inv.distributorId = tyDistributorId;
                     }
                     const addQty = Number(item.quantity) || 0;
                     const prevQty = Number(inv.quantityOnHand) || 0;
@@ -11050,6 +11121,30 @@ app.post('/api/admin/sale/ty-inventory/finalize', authMiddleware, adminMiddlewar
                     inv.lastCost = cogs;
                     inv.updatedAt = new Date();
                     await inv.save();
+
+                    // Synthetic batch row for Ty's handoff — gives the lifecycle
+                    // and expiring-batch dashboards something to trace.
+                    try {
+                        const batch = new InventoryBatch({
+                            inventoryId: inv._id,
+                            chemicalId: chemical._id,
+                            productName: chemical.productName,
+                            quantityReceived: addQty,
+                            quantityRemaining: addQty,
+                            unit: chemical.unit,
+                            costPerUnit: cogs,
+                            totalCost: Math.round(cogs * addQty * 100) / 100,
+                            location: 'otis',
+                            supplierName: 'M5 Ag (Ty handoff)',
+                            purchaseOrderNumber: 'TY-HANDOFF-2026-11',
+                            status: 'active',
+                            receivedDate: new Date(),
+                            notes: `Ty's 2026-11-06 inventory handoff — ${item.cogsSource || 'COGS per invoice'}`
+                        });
+                        await batch.save();
+                    } catch (be) {
+                        console.warn('[ty finalize] batch write failed for', chemical.productName, ':', be.message);
+                    }
                 }
 
                 results.push({
