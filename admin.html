@@ -2568,6 +2568,12 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
                             <option value="in_stock" selected>In Stock</option>
                             <option value="out_of_stock">Out of Stock</option>
                         </select>
+                        <select id="inventoryLocationFilter" onchange="filterInventory()" style="padding: 8px 12px; border: 2px solid var(--border); border-radius: var(--radius);" title="Filter by warehouse location">
+                            <option value="">All Locations</option>
+                            <option value="main">Main</option>
+                            <option value="otis">Otis (Ty)</option>
+                            <option value="haxtun">Haxtun (Kyle)</option>
+                        </select>
                     </div>
                 </div>
 
@@ -2606,7 +2612,7 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
                         </div>
                         <div class="stat-content">
                             <span class="stat-value" id="inventoryCategories">0</span>
-                            <span class="stat-label">Categories</span>
+                            <span class="stat-label">Locations</span>
                         </div>
                     </div>
                 </div>
@@ -2658,6 +2664,7 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
                             <tr>
                                 <th>Product Name</th>
                                 <th>Held By</th>
+                                <th title="Warehouse the stock sits in">Location</th>
                                 <th>Category</th>
                                 <th style="text-align: center;" title="Physical stock in warehouse">On Hand</th>
                                 <th style="text-align: center;" title="Allocated to customer orders">Reserved</th>
@@ -2671,7 +2678,7 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
                             </tr>
                         </thead>
                         <tbody id="inventoryTableBody">
-                            <tr><td colspan="11" class="loading">Loading inventory...</td></tr>
+                            <tr><td colspan="13" class="loading">Loading inventory...</td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -13441,7 +13448,7 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
             const currentUserId = userData._id || userData.id;
 
             if (!items || items.length === 0) {
-                tbody.innerHTML = '<tr><td colspan="12" class="empty">No inventory items. Click "+ Add Inventory" to add products.</td></tr>';
+                tbody.innerHTML = '<tr><td colspan="13" class="empty">No inventory items. Click "+ Add Inventory" to add products.</td></tr>';
                 return;
             }
 
@@ -13476,10 +13483,14 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
                 const distributorName = item.distributorId?.name || 'Unassigned';
                 const distributorColor = distributorName === 'Unassigned' ? '#999' : distributorName.includes('Kyle') || distributorName.includes('kyle') ? '#2563eb' : '#7c3aed';
 
+                const loc = String(item.location || 'main').toLowerCase();
+                const locLabel = { main: 'Main', otis: 'Otis (Ty)', haxtun: 'Haxtun (Kyle)' }[loc] || loc;
+                const locColor = { main: '#6b7280', otis: '#2563eb', haxtun: '#7c3aed' }[loc] || '#6b7280';
                 return `
                     <tr>
                         <td><strong>${item.productName}</strong>${item.packSize ? `<br><span style="color: var(--text-muted); font-size: 0.8rem;">${item.packSize}</span>` : ''}</td>
                         <td><span style="color: ${distributorColor}; font-weight: 600; font-size: 0.85rem;">${distributorName.split(' ')[0]}</span></td>
+                        <td><span class="order-status" style="background: #f3f4f6; color: ${locColor}; font-weight: 600;">${locLabel}</span></td>
                         <td><span class="order-status" style="background: #f3f4f6; color: #374151;">${category}</span></td>
                         <td style="text-align: center;"><strong>${onHand.toLocaleString()}</strong></td>
                         <td style="text-align: center; color: ${reserved > 0 ? '#dc2626' : '#666'};">${reserved.toLocaleString()}</td>
@@ -13536,33 +13547,48 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
 
             alertSection.style.display = 'block';
 
+            // Audit finding J fix (2026-11-29): this whole section was reading
+            // Inventory.lowStockThreshold / .quantity / .sku / .costPerUnit —
+            // none of which exist on the schema — so every value rendered as
+            // undefined/NaN and the alert bar was effectively broken. Correct
+            // fields: reorderPoint, quantityOnHand, averageCost.
+            const _qty = (item) => Number(item.quantityOnHand ?? item.quantity) || 0;
+            const _threshold = (item) => Number(item.reorderPoint ?? item.lowStockThreshold) || 0;
+            const _cost = (item) => Number(item.averageCost ?? item.costPerUnit) || 0;
+
             // Sort by urgency (items at 0 first, then by percentage of threshold remaining)
             lowStockItems.sort((a, b) => {
-                const aUrgency = a.quantity === 0 ? -1 : a.quantity / a.lowStockThreshold;
-                const bUrgency = b.quantity === 0 ? -1 : b.quantity / b.lowStockThreshold;
+                const aQ = _qty(a), aT = _threshold(a);
+                const bQ = _qty(b), bT = _threshold(b);
+                const aUrgency = aQ === 0 ? -1 : (aT > 0 ? aQ / aT : 999);
+                const bUrgency = bQ === 0 ? -1 : (bT > 0 ? bQ / bT : 999);
                 return aUrgency - bUrgency;
             });
 
             let totalReorderCost = new Decimal(0);
 
             tableBody.innerHTML = lowStockItems.map(item => {
-                const isCritical = item.quantity === 0;
-                const suggestedOrder = Math.max(item.lowStockThreshold * 2, (item.lowStockThreshold - item.quantity) + item.lowStockThreshold);
-                const estCost = new Decimal(suggestedOrder).times(item.costPerUnit || 0);
+                const qty = _qty(item);
+                const threshold = _threshold(item);
+                const unitCost = _cost(item);
+                const isCritical = qty === 0;
+                const suggestedOrder = Math.max(threshold * 2, (threshold - qty) + threshold);
+                const estCost = new Decimal(suggestedOrder).times(unitCost);
                 totalReorderCost = totalReorderCost.plus(estCost);
 
                 const qtyClass = isCritical ? 'critical' : 'low';
                 const rowClass = isCritical ? 'critical' : '';
+                const loc = String(item.location || 'main');
 
                 return `
                     <tr class="${rowClass}">
                         <td>
                             <strong>${item.productName || 'Unknown'}</strong>
-                            ${item.sku ? `<br><span style="color: #666; font-size: 0.8rem;">SKU: ${item.sku}</span>` : ''}
+                            ${item.packSize ? `<br><span style="color: #666; font-size: 0.8rem;">${item.packSize} · ${loc}</span>` : `<br><span style="color: #666; font-size: 0.8rem;">${loc}</span>`}
                         </td>
                         <td><span class="status-tag status-${item.category || 'other'}">${item.category || 'Other'}</span></td>
-                        <td><span class="qty-badge ${qtyClass}">${isCritical ? 'OUT' : item.quantity} ${item.unit || ''}</span></td>
-                        <td>${item.lowStockThreshold} ${item.unit || ''}</td>
+                        <td><span class="qty-badge ${qtyClass}">${isCritical ? 'OUT' : qty} ${item.unit || ''}</span></td>
+                        <td>${threshold} ${item.unit || ''}</td>
                         <td><span class="suggested-qty">+${suggestedOrder} ${item.unit || ''}</span></td>
                         <td><strong>${fmtMoneyLocale(estCost)}</strong></td>
                         <td><button class="btn-reorder" onclick="createPOForItem('${item.id || item._id}')">Create PO</button></td>
@@ -13589,22 +13615,32 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
 
         // Generate reorder report
         function generateReorderReport() {
-            const lowStockItems = allInventory.filter(item => item.lowStockThreshold && item.quantity <= item.lowStockThreshold);
+            // Same field-name fix as updateLowInventoryAlert.
+            const _qty = (item) => Number(item.quantityOnHand ?? item.quantity) || 0;
+            const _threshold = (item) => Number(item.reorderPoint ?? item.lowStockThreshold) || 0;
+            const _cost = (item) => Number(item.averageCost ?? item.costPerUnit) || 0;
+            const lowStockItems = allInventory.filter(item => {
+                const t = _threshold(item);
+                return t > 0 && _qty(item) <= t;
+            });
 
             if (lowStockItems.length === 0) {
                 toast('No items currently need reordering.', 'error');
                 return;
             }
 
-            let csvContent = 'Product Name,SKU,Category,Current Qty,Unit,Threshold,Suggested Order,Cost Per Unit,Est. Reorder Cost,Location,Notes\n';
+            let csvContent = 'Product Name,Pack Size,Category,Current Qty,Unit,Reorder Point,Suggested Order,Average Cost,Est. Reorder Cost,Location\n';
 
             let totalCost = new Decimal(0);
             lowStockItems.forEach(item => {
-                const suggestedOrder = Math.max(item.lowStockThreshold * 2, (item.lowStockThreshold - item.quantity) + item.lowStockThreshold);
-                const estCost = new Decimal(suggestedOrder).times(item.costPerUnit || 0);
+                const qty = _qty(item);
+                const threshold = _threshold(item);
+                const unitCost = _cost(item);
+                const suggestedOrder = Math.max(threshold * 2, (threshold - qty) + threshold);
+                const estCost = new Decimal(suggestedOrder).times(unitCost);
                 totalCost = totalCost.plus(estCost);
 
-                csvContent += `"${item.productName || ''}","${item.sku || ''}","${item.category || ''}",${item.quantity || 0},"${item.unit || ''}",${item.lowStockThreshold || 0},${suggestedOrder},${item.costPerUnit || 0},${estCost.toFixed(2)},"${item.location || ''}","${(item.notes || '').replace(/"/g, '""')}"\n`;
+                csvContent += `"${item.productName || ''}","${item.packSize || ''}","${item.category || ''}",${qty},"${item.unit || ''}",${threshold},${suggestedOrder},${unitCost},${estCost.toFixed(2)},"${item.location || 'main'}"\n`;
             });
 
             csvContent += `\n"TOTAL","","","","","","","","${new Decimal(totalCost).toFixed(2)}","",""\n`;
@@ -13627,7 +13663,10 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
             const item = allInventory.find(i => (i.id || i._id) === itemId);
             if (!item) return;
 
-            const suggestedOrder = Math.max(item.lowStockThreshold * 2, (item.lowStockThreshold - item.quantity) + item.lowStockThreshold);
+            const qty = Number(item.quantityOnHand ?? item.quantity) || 0;
+            const threshold = Number(item.reorderPoint ?? item.lowStockThreshold) || 0;
+            const unitCost = Number(item.averageCost ?? item.costPerUnit) || 0;
+            const suggestedOrder = Math.max(threshold * 2, (threshold - qty) + threshold);
 
             // Pre-fill PO modal if it exists, otherwise alert
             if (typeof openCreatePOModal === 'function') {
@@ -13640,7 +13679,7 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
                     if (qtyInput) qtyInput.value = suggestedOrder;
                 }, 100);
             } else {
-                toast(`Create a Purchase Order for:\n\nProduct: ${item.productName}\nSuggested Qty: ${suggestedOrder} ${item.unit || ''}\nEst. Cost: ${fmtMoney(new Decimal(suggestedOrder).times(item.costPerUnit || 0))}`, 'info');
+                toast(`Create a Purchase Order for:\n\nProduct: ${item.productName}\nSuggested Qty: ${suggestedOrder} ${item.unit || ''}\nEst. Cost: ${fmtMoney(new Decimal(suggestedOrder).times(unitCost))}`, 'info');
             }
         }
 
@@ -13950,6 +13989,7 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
             const searchTerm = document.getElementById('inventorySearch').value.toLowerCase();
             const categoryFilter = document.getElementById('inventoryCategoryFilter').value;
             const stockFilter = document.getElementById('inventoryStockFilter')?.value || '';
+            const locationFilter = document.getElementById('inventoryLocationFilter')?.value || '';
 
             let filtered = allInventory;
 
@@ -13974,6 +14014,10 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
                         default: return true;
                     }
                 });
+            }
+
+            if (locationFilter) {
+                filtered = filtered.filter(item => String(item.location || 'main').toLowerCase() === locationFilter);
             }
 
             renderInventory(filtered);

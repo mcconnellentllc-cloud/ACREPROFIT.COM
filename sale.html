@@ -402,8 +402,13 @@
                 grid.innerHTML = '<div class="empty-state">No products match your filter.</div>';
                 return;
             }
-            grid.innerHTML = filtered.map(p => `
-                <div class="card">
+            grid.innerHTML = filtered.map(p => {
+                const inStock = p.inStock !== false && (p.quantityAvailable === undefined || p.quantityAvailable > 0);
+                const availNote = p.quantityAvailable !== undefined && p.quantityAvailable < 1000
+                    ? `<div class="stock-note" style="font-size:12px;color:${inStock ? 'var(--accent)' : 'var(--sale)'};margin-bottom:8px;">${inStock ? `Only ${p.quantityAvailable} ${escapeHtml(p.unit || '')} left` : 'Out of stock'}</div>`
+                    : '';
+                return `
+                <div class="card" ${!inStock ? 'style="opacity:0.55;"' : ''}>
                     ${p.discountPercent > 0 ? `<div class="card-badge">${p.discountPercent}% OFF</div>` : ''}
                     <h3>${escapeHtml(p.productName)}</h3>
                     <div class="meta">${escapeHtml(p.manufacturer || '')} · ${escapeHtml(p.packSize || '')} ${escapeHtml(p.unit || '')}</div>
@@ -412,18 +417,24 @@
                         <span class="price-sale">${fmt(p.salePrice)}</span>
                     </div>
                     <div class="savings">You save ${fmt(p.savings)}</div>
+                    ${availNote}
                     <div class="qty-row">
-                        <input type="number" min="1" value="1" id="qty-${p.id}" aria-label="Quantity">
-                        <button class="btn btn-primary" onclick="addToCart('${p.id}')">Add</button>
+                        <input type="number" min="1" ${p.quantityAvailable ? `max="${p.quantityAvailable}"` : ''} value="1" id="qty-${p.id}" aria-label="Quantity" ${!inStock ? 'disabled' : ''}>
+                        <button class="btn btn-primary" onclick="addToCart('${p.id}')" ${!inStock ? 'disabled' : ''}>${inStock ? 'Add' : 'Sold out'}</button>
                     </div>
-                </div>
-            `).join('');
+                </div>`;
+            }).join('');
         }
 
         function addToCart(id) {
             const p = products.find(x => String(x.id) === String(id));
             if (!p) return;
             const qty = Math.max(1, parseInt(document.getElementById('qty-' + id).value) || 1);
+            // Enforce on-hand cap client-side too (server is authoritative).
+            if (p.quantityAvailable !== undefined && qty > p.quantityAvailable) {
+                alert(`Only ${p.quantityAvailable} ${p.unit || ''} of ${p.productName} available. Please adjust the quantity.`);
+                return;
+            }
             const existing = cart.find(c => String(c.chemicalId) === String(id));
             if (existing) {
                 existing.quantity += qty;
