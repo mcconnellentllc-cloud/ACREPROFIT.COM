@@ -166,17 +166,37 @@
             }
         }
 
-        async function applyFinalize() {
-            if (!confirm('Finalize Ty\'s import for real?\n\nThis will:\n• Add Ty\'s quantities to Otis warehouse inventory\n• Set retail + sale prices on all 19 items\n• Create new Chemical records for anything not in the catalog\n• Turn sale mode ON (storefront goes live)\n\nContinue?')) return;
+        async function applyFinalize(force = false) {
+            const confirmMsg = force
+                ? '⚠️ FORCE RE-APPLY: this will ADD Ty\'s quantities on top of what is already in Otis.\n\nOnly do this if you have rolled back the prior run manually. Continue?'
+                : 'Finalize Ty\'s import for real?\n\nThis will:\n• Add Ty\'s quantities to Otis warehouse inventory\n• Set retail + sale prices on all 19 items\n• Create new Chemical records for anything not in the catalog\n• Turn sale mode ON (storefront goes live)\n\nContinue?';
+            if (!confirm(confirmMsg)) return;
             document.getElementById('root').innerHTML = '<div class="loading">Applying… don\'t close the tab.</div>';
             try {
                 const res = await fetch(`${API_URL}/api/admin/sale/ty-inventory/finalize`, {
                     method: 'POST',
                     headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ dryRun: false })
+                    body: JSON.stringify({ dryRun: false, force })
                 });
-                if (!res.ok) throw new Error((await res.json()).error || 'failed');
-                render(await res.json(), 'applied');
+                const data = await res.json();
+                // 409 = already finalized. Show a friendly state with option to force.
+                if (res.status === 409 && data.alreadyFinalized) {
+                    document.getElementById('root').innerHTML = `
+                        <div style="background:#fef3c7; padding:20px; border-radius:10px; border-left:4px solid var(--warn); margin-bottom:20px;">
+                            <h2 style="margin-bottom:8px;">Already finalized</h2>
+                            <p>Ty's import was already applied on <strong>${escapeHtml(new Date(data.at).toLocaleString())}</strong> by <strong>${escapeHtml(data.by || 'unknown')}</strong>.</p>
+                            <p style="margin-top:8px;">Applied: ${data.appliedCount || '?'} items.</p>
+                            <p style="margin-top:14px; font-size:13px; color:var(--mute);">${escapeHtml(data.hint || '')}</p>
+                            <div style="margin-top:14px; display:flex; gap:10px;">
+                                <a href="/sale.html" class="btn primary" style="text-decoration:none;">→ View sale page</a>
+                                <a href="/admin.html#flash-sale" class="btn">→ Flash Sale admin</a>
+                                <button class="btn" style="color:var(--sale); border-color:var(--sale);" onclick="applyFinalize(true)">⚠ Force re-apply</button>
+                            </div>
+                        </div>`;
+                    return;
+                }
+                if (!res.ok) throw new Error(data.error || 'failed');
+                render(data, 'applied');
             } catch (e) {
                 document.getElementById('root').innerHTML = `<div class="error">Failed: ${escapeHtml(e.message)}</div>`;
             }
