@@ -3434,14 +3434,47 @@ async function receiveInventory({ chemicalId, productName, packSize, unit, quant
             console.log(`Speculation cleared: ${productName} — PO ${poNumber || 'manual'} landed`);
         }
 
+        // Audit finding F fix (2026-11-29): previously this auto-rewrote
+        // sellPrice/adminPrice on every PO receive. A single miskeyed cost
+        // or freight re-bill would silently jump retail across the system,
+        // change per-order commissions mid-flight, and could violate the
+        // 95% sale floor on active sale items. New rules:
+        //   1. costPrice always updates to reflect the most recent invoice
+        //      (that is literally what COGS is).
+        //   2. adminPrice/sellPrice ONLY update when the cost delta is
+        //      modest (≤15% change) AND the product is NOT currently on
+        //      sale. A larger jump or an onSale product writes to
+        //      ChemicalPriceHistory as pendingReview — admin must confirm
+        //      in the Pricing tab before retail moves.
+        //   3. Every change, applied or pending, is logged to
+        //      ChemicalPriceHistory.
         if (unitCost !== chemical.costPrice) {
-            const oldCost = chemical.costPrice;
-            chemical.costPrice = unitCost;
-            chemical.adminPrice = Math.round((unitCost + (chemical.adminMarginDollars || 0)) * 100) / 100;
-            chemical.sellPrice = Math.round((chemical.adminPrice + (chemical.marginDollars || 0)) * 100) / 100;
-            chemical.margin = chemical.sellPrice > 0 ? Math.round(((chemical.sellPrice - chemical.costPrice) / chemical.sellPrice) * 10000) / 100 : 0;
+            const oldCost = Number(chemical.costPrice) || 0;
+            const newCost = Number(unitCost) || 0;
+            const costDeltaPct = oldCost > 0 ? Math.abs(newCost - oldCost) / oldCost : 1;
+            const onSaleLock = !!chemical.onSale;
+            const shouldAutoUpdate = costDeltaPct <= 0.15 && !onSaleLock;
+
+            chemical.costPrice = newCost;
             chemical.priceDate = new Date();
             chemical.updatedAt = new Date();
+
+            let newAdminPrice = chemical.adminPrice;
+            let newSellPrice = chemical.sellPrice;
+            let noteSuffix;
+            if (shouldAutoUpdate) {
+                newAdminPrice = Math.round((newCost + (chemical.adminMarginDollars || 0)) * 100) / 100;
+                newSellPrice = Math.round((newAdminPrice + (chemical.marginDollars || 0)) * 100) / 100;
+                chemical.adminPrice = newAdminPrice;
+                chemical.sellPrice = newSellPrice;
+                chemical.margin = newSellPrice > 0 ? Math.round(((newSellPrice - newCost) / newSellPrice) * 10000) / 100 : 0;
+                noteSuffix = `Auto-applied: margins unchanged, retail $${newSellPrice.toFixed(2)}.`;
+            } else {
+                const reasons = [];
+                if (costDeltaPct > 0.15) reasons.push(`cost delta ${(costDeltaPct * 100).toFixed(1)}% exceeds 15% auto-apply threshold`);
+                if (onSaleLock) reasons.push('product is currently on sale (retail locked while onSale=true)');
+                noteSuffix = `PENDING ADMIN REVIEW — ${reasons.join('; ')}. costPrice updated; adminPrice/sellPrice NOT touched. Confirm in Products → Pricing.`;
+            }
             await chemical.save({ session });
 
             await ChemicalPriceHistory.create([{
@@ -3450,42 +3483,58 @@ async function receiveInventory({ chemicalId, productName, packSize, unit, quant
                 sourceSupplier: chemical.sourceSupplier,
                 packSize: chemical.packSize,
                 unit: chemical.unit,
-                costPrice: unitCost,
+                costPrice: newCost,
                 previousCostPrice: oldCost,
-                adminPrice: chemical.adminPrice,
-                sellPrice: chemical.sellPrice,
+                adminPrice: newAdminPrice,
+                sellPrice: newSellPrice,
                 priceVersion: `PO-${poNumber || 'manual'}`,
-                notes: `Cost $${oldCost.toFixed(2)} → $${unitCost.toFixed(2)} via ${poNumber || 'receive'}. Margins unchanged.`
+                notes: `Cost $${oldCost.toFixed(2)} → $${newCost.toFixed(2)} via ${poNumber || 'receive'}. ${noteSuffix}`
             }], { session });
 
-            console.log(`Price auto-updated: ${productName} cost $${oldCost.toFixed(2)} → $${unitCost.toFixed(2)}, sell $${chemical.sellPrice.toFixed(2)} (margins unchanged)`);
+            console.log(`Price ${shouldAutoUpdate ? 'auto-updated' : 'PENDING REVIEW'}: ${productName} cost $${oldCost.toFixed(2)} → $${newCost.toFixed(2)}${shouldAutoUpdate ? `, sell $${newSellPrice.toFixed(2)}` : ' (retail unchanged, needs admin confirm)'}`);
         }
     }
 
     return { inventory, transaction, batch };
 }
 
-// Helper: Deduct inventory when fulfilling an order
-async function deductInventory({ chemicalId, quantity, location, orderId, orderNumber, userId, notes }) {
-    const inventory = await Inventory.findOne({ chemicalId, location: location || 'main' });
+// Helper: Deduct inventory when fulfilling an order.
+// CRITICAL FIX (audit finding B, 2026-11-29): previously this only decremented
+// quantityOnHand and recomputed quantityAvailable = onHand - reserved — without
+// ever lowering quantityReserved. Every delivered order that was reserved first
+// left a permanent ghost reservation. Over time quantityReserved drifted high,
+// quantityAvailable went negative, and new orders got refused ("Insufficient
+// inventory") even when shelves were full. Now we ALSO release the reservation
+// (bounded by what's actually reserved — some paths may deduct without a prior
+// reserve, e.g. direct-sale, and shouldn't go negative).
+async function deductInventory({ chemicalId, quantity, location, orderId, orderNumber, userId, notes, session }) {
+    const invQuery = Inventory.findOne({ chemicalId, location: location || 'main' });
+    if (session) invQuery.session(session);
+    const inventory = await invQuery;
 
     if (!inventory) {
         throw new Error(`No inventory found for product at location ${location || 'main'}`);
     }
 
-    if (inventory.quantityAvailable < quantity) {
-        throw new Error(`Insufficient inventory. Available: ${inventory.quantityAvailable}, Requested: ${quantity}`);
+    // Overcheck uses onHand (not available) because the reservation is almost
+    // always our own — we're about to release it. Oversell throws loudly instead
+    // of silently clamping at zero so the problem shows up in the audit log.
+    if (inventory.quantityOnHand < quantity) {
+        throw new Error(`OVERSELL: Cannot deduct ${quantity} ${inventory.unit || 'units'} of ${inventory.productName} from ${location || 'main'} — only ${inventory.quantityOnHand} on hand.`);
     }
 
     const previousQuantity = inventory.quantityOnHand;
     const newQuantity = previousQuantity - quantity;
+    const prevReserved = Number(inventory.quantityReserved) || 0;
+    const releaseQty = Math.min(quantity, prevReserved); // can't release more than reserved
 
     inventory.quantityOnHand = newQuantity;
+    inventory.quantityReserved = prevReserved - releaseQty;
     inventory.quantityAvailable = newQuantity - inventory.quantityReserved;
     inventory.lastSoldDate = new Date();
     inventory.updatedAt = new Date();
 
-    await inventory.save();
+    await inventory.save({ session });
 
     // Create transaction record
     const transaction = new InventoryTransaction({
@@ -3506,13 +3555,21 @@ async function deductInventory({ chemicalId, quantity, location, orderId, orderN
         createdBy: userId
     });
 
-    await transaction.save();
+    await transaction.save({ session });
 
     return { inventory, transaction };
 }
 
-// Helper: Reserve inventory when an order is placed/updated
-async function reserveInventory({ chemicalId, quantity, location, orderId, orderNumber, userId, notes, session }) {
+// Helper: Reserve inventory when an order is placed/updated.
+// CRITICAL FIX (audit finding E, 2026-11-29): previously this blindly added to
+// quantityReserved with no availability check — any flow could reserve more
+// than existed, pushing quantityAvailable negative and leaving orphan reservations
+// when downstream deduct threw. Now we validate up front; the caller gets a
+// clear INSUFFICIENT_INVENTORY error rather than a time-bomb reservation.
+// Note on races: for multi-instance Render deploys, callers should wrap this
+// in a transaction OR switch to findOneAndUpdate with a $gte guard. This helper
+// is best-effort serialization only.
+async function reserveInventory({ chemicalId, quantity, location, orderId, orderNumber, userId, notes, session, allowOverreserve = false }) {
     const invQuery = Inventory.findOne({ chemicalId, location: location || 'main' });
     if (session) invQuery.session(session);
     let inventory = await invQuery;
@@ -3536,8 +3593,24 @@ async function reserveInventory({ chemicalId, quantity, location, orderId, order
     }
 
     const previousReserved = inventory.quantityReserved || 0;
+    const onHand = Number(inventory.quantityOnHand) || 0;
+    const available = onHand - previousReserved;
+
+    // Availability guard — only skipped when the caller explicitly opts in
+    // (allowOverreserve). Useful for order-edit flows where a prior reservation
+    // is being replaced. Everywhere else, reserving more than exists is a bug.
+    if (!allowOverreserve && available < quantity) {
+        const err = new Error(`INSUFFICIENT_INVENTORY: cannot reserve ${quantity} ${inventory.unit || 'units'} of ${inventory.productName} at ${location || 'main'} — only ${available} available (${onHand} on hand, ${previousReserved} already reserved).`);
+        err.code = 'INSUFFICIENT_INVENTORY';
+        err.productName = inventory.productName;
+        err.location = location || 'main';
+        err.requested = quantity;
+        err.available = available;
+        throw err;
+    }
+
     inventory.quantityReserved = previousReserved + quantity;
-    inventory.quantityAvailable = inventory.quantityOnHand - inventory.quantityReserved;
+    inventory.quantityAvailable = onHand - inventory.quantityReserved;
     inventory.updatedAt = new Date();
 
     await inventory.save({ session });
@@ -6219,9 +6292,12 @@ app.get('/api/admin/reconciliation/center', authMiddleware, partnerMiddleware, a
         }
 
         // Inventory value: prefer the hand-counted snapshot in banking.json
-        // (from Kyle's photos + Ty's PDF). Fall back to Mongo's live catalog
-        // only if the snapshot is missing. Mongo's quantityOnHand is almost
-        // always zero because the catalog isn't maintained to match shelves.
+        // (from Kyle's photos + Ty's PDF). Fall back to the live Inventory
+        // collection summed across every location only if the snapshot is
+        // missing. Audit finding A fix (2026-11-29): the previous fallback
+        // queried Chemical.quantityOnHand — a field that doesn't exist on
+        // the Chemical schema — so it always returned 0. Real on-hand is
+        // on Inventory docs, keyed by (chemicalId, location).
         let inventoryValue = 0, inventoryItems = 0, inventorySource = 'none';
         if (banking.physicalInventoryOnHand && banking.physicalInventoryOnHand.totalValue !== undefined) {
             inventoryValue = Number(banking.physicalInventoryOnHand.totalValue) || 0;
@@ -6231,18 +6307,20 @@ app.get('/api/admin/reconciliation/center', authMiddleware, partnerMiddleware, a
             inventorySource = 'physical-snapshot';
         } else {
             try {
-                const chemicals = await Chemical.find({}).select('quantityOnHand averageCost lastCost').lean();
-                chemicals.forEach(c => {
-                    const qty = Number(c.quantityOnHand) || 0;
-                    const cost = Number(c.averageCost) || Number(c.lastCost) || 0;
+                const invRows = await Inventory.find({ quantityOnHand: { $gt: 0 } })
+                    .select('chemicalId location quantityOnHand averageCost lastCost')
+                    .lean();
+                invRows.forEach(r => {
+                    const qty = Number(r.quantityOnHand) || 0;
+                    const cost = Number(r.averageCost) || Number(r.lastCost) || 0;
                     if (qty > 0) {
                         inventoryValue += qty * cost;
                         inventoryItems++;
                     }
                 });
-                inventorySource = 'mongo-catalog';
+                inventorySource = 'mongo-inventory-live';
             } catch (err) {
-                console.warn('[reconciliation] Chemical read failed:', err.message);
+                console.warn('[reconciliation] Inventory read failed:', err.message);
             }
         }
 
@@ -6377,10 +6455,11 @@ app.get('/api/admin/reconciliation/center', authMiddleware, partnerMiddleware, a
 // ---- CHEMICAL LEDGER (partner tier) ----
 // Per-product ledger: purchased (from parsed supplier statements in
 // server/chemical-purchases.json) vs. sold (live aggregate of all
-// Invoice.items) vs. on-hand (live from Chemical.quantityOnHand).
-// The product-name match between suppliers and the AcreProfit catalog
-// is fuzzy — the UI surfaces mismatches so partners can confirm which
-// supplier product maps to which catalog product.
+// Invoice.items) vs. on-hand (live sum across all Inventory locations
+// for each chemicalId). The product-name match between suppliers and
+// the AcreProfit catalog is fuzzy — the UI surfaces mismatches so
+// partners can confirm which supplier product maps to which catalog
+// product.
 function _normalizeProductName(name) {
     return String(name || '').toLowerCase().replace(/\s+/g, ' ').trim();
 }
@@ -6413,12 +6492,34 @@ app.get('/api/admin/chemical-ledger/summary', authMiddleware, partnerMiddleware,
             console.warn('[chemical-ledger] Invoice aggregation failed:', err.message);
         }
 
-        // 3. On-hand from Chemical catalog
+        // 3. On-hand live from the Inventory collection, summed across locations.
+        // Audit finding A fix (2026-11-29): previously this queried
+        // Chemical.quantityOnHand — a nonexistent field — so every row's on-hand
+        // was 0 and every product showed a huge negative delta in the ledger
+        // report. We now aggregate by chemicalId in Inventory (where on-hand is
+        // actually tracked) and join back to Chemical for name/unit/pricing.
         let chemicals = [];
         try {
-            chemicals = await Chemical.find({}).select('productName unit packSize quantityOnHand averageCost sellPrice').lean();
+            const chemicalDocs = await Chemical.find({}).select('productName unit packSize averageCost sellPrice').lean();
+            const invByChemical = await Inventory.aggregate([
+                { $group: {
+                    _id: '$chemicalId',
+                    totalOnHand: { $sum: '$quantityOnHand' },
+                    avgOfAverageCost: { $avg: '$averageCost' },
+                    latestLastCost: { $max: '$lastCost' }
+                }}
+            ]);
+            const invMap = new Map(invByChemical.map(r => [String(r._id), r]));
+            chemicals = chemicalDocs.map(c => {
+                const liveInv = invMap.get(String(c._id));
+                return {
+                    ...c,
+                    quantityOnHand: liveInv ? Number(liveInv.totalOnHand) || 0 : 0,
+                    averageCost: Number(c.averageCost) || (liveInv ? Number(liveInv.avgOfAverageCost) || 0 : 0)
+                };
+            });
         } catch (err) {
-            console.warn('[chemical-ledger] Chemical read failed:', err.message);
+            console.warn('[chemical-ledger] Chemical/Inventory read failed:', err.message);
         }
 
         // Group purchases by normalized product name
@@ -19184,7 +19285,17 @@ app.post('/api/admin/invoices/:id/payment', authMiddleware, adminMiddleware, asy
                     const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: 'main' });
                     if (inv) {
                         const prevQty = inv.quantityOnHand;
-                        inv.quantityOnHand = Math.max(0, inv.quantityOnHand - (item.quantity || 0));
+                        const qty = Number(item.quantity) || 0;
+                        // Audit finding G fix (2026-11-29): surface oversells instead
+                        // of silently clamping at 0. Also release the reservation if
+                        // one exists (audit finding B).
+                        if (prevQty < qty) {
+                            console.warn(`[OVERSELL] Invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at main`);
+                        }
+                        const prevReserved = Number(inv.quantityReserved) || 0;
+                        const releaseQty = Math.min(qty, prevReserved);
+                        inv.quantityOnHand = prevQty - qty;   // allow negative; caller sees warning
+                        inv.quantityReserved = prevReserved - releaseQty;
                         inv.quantityAvailable = inv.quantityOnHand - inv.quantityReserved;
                         inv.lastSoldDate = new Date();
                         inv.updatedAt = new Date();
@@ -19277,7 +19388,14 @@ app.post('/api/admin/invoices/:id/delivery', authMiddleware, adminMiddleware, as
                             const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: 'main' });
                             if (inv) {
                                 const prevQty = inv.quantityOnHand;
-                                inv.quantityOnHand = Math.max(0, inv.quantityOnHand - (item.quantity || 0));
+                                const qty = Number(item.quantity) || 0;
+                                if (prevQty < qty) {
+                                    console.warn(`[OVERSELL] Standalone invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at main`);
+                                }
+                                const prevReserved = Number(inv.quantityReserved) || 0;
+                                const releaseQty = Math.min(qty, prevReserved);
+                                inv.quantityOnHand = prevQty - qty;
+                                inv.quantityReserved = prevReserved - releaseQty;
                                 inv.quantityAvailable = inv.quantityOnHand - inv.quantityReserved;
                                 inv.lastSoldDate = new Date();
                                 inv.updatedAt = new Date();
@@ -19354,7 +19472,14 @@ app.post('/api/orders/:id/confirm-delivery', authMiddleware, async (req, res) =>
                             const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: 'main' });
                             if (inv) {
                                 const prevQty = inv.quantityOnHand;
-                                inv.quantityOnHand = Math.max(0, inv.quantityOnHand - (item.quantity || 0));
+                                const qty = Number(item.quantity) || 0;
+                                if (prevQty < qty) {
+                                    console.warn(`[OVERSELL] Invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at main`);
+                                }
+                                const prevReserved = Number(inv.quantityReserved) || 0;
+                                const releaseQty = Math.min(qty, prevReserved);
+                                inv.quantityOnHand = prevQty - qty;
+                                inv.quantityReserved = prevReserved - releaseQty;
                                 inv.quantityAvailable = inv.quantityOnHand - inv.quantityReserved;
                                 inv.lastSoldDate = new Date();
                                 inv.updatedAt = new Date();
