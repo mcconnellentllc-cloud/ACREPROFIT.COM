@@ -3560,6 +3560,49 @@ async function deductInventory({ chemicalId, quantity, location, orderId, orderN
     return { inventory, transaction };
 }
 
+// Helper: pick the best warehouse location to sell from.
+// Audit finding D (2026-11-29): the sell/reserve/release paths all hardcoded
+// `location: 'main'`, meaning Ty's $208k in Otis would never decrement on
+// sale — reserveInventory would auto-create a zero-qty main record and go
+// negative. This resolver scans all Inventory docs for the chemical and
+// picks the one with enough available stock, preferring locations in a
+// stable order so the same product always ships from the same shelf
+// until it runs out.
+//
+// Returns the chosen location string. If an explicit `hintedLocation` has
+// enough stock, it wins. If no location has enough on its own, we fall back
+// to the one with the most available (even if insufficient — the caller's
+// downstream oversell warning handles that), and ultimately to main.
+//
+// Preference order: hinted > main > otis > haxtun > (any other) > main.
+const LOCATION_PREF = ['main', 'otis', 'haxtun'];
+async function _resolveSellLocation({ chemicalId, quantity, hintedLocation, session }) {
+    const q = Inventory.find({ chemicalId })
+        .select('location quantityOnHand quantityReserved quantityAvailable')
+        .lean();
+    if (session) q.session(session);
+    const rows = await q;
+    if (!rows.length) return hintedLocation || 'main';
+
+    const available = (r) => Math.max(0, (Number(r.quantityOnHand) || 0) - (Number(r.quantityReserved) || 0));
+
+    if (hintedLocation) {
+        const hinted = rows.find(r => r.location === hintedLocation);
+        if (hinted && available(hinted) >= quantity) return hintedLocation;
+    }
+    // Pref order
+    for (const loc of LOCATION_PREF) {
+        const row = rows.find(r => r.location === loc);
+        if (row && available(row) >= quantity) return loc;
+    }
+    // Any other location with enough
+    const other = rows.find(r => !LOCATION_PREF.includes(r.location) && available(r) >= quantity);
+    if (other) return other.location;
+    // Nothing has enough — pick the one with the most available.
+    rows.sort((a, b) => available(b) - available(a));
+    return rows[0]?.location || hintedLocation || 'main';
+}
+
 // Helper: Reserve inventory when an order is placed/updated.
 // CRITICAL FIX (audit finding E, 2026-11-29): previously this blindly added to
 // quantityReserved with no availability check — any flow could reserve more
@@ -7432,14 +7475,22 @@ app.post('/api/admin/orders/for-customer', authMiddleware, adminMiddleware, asyn
                     for (const chem of normalizedChemicals) {
                         const qty = chem.qty || chem.quantity || 0;
                         if (chem.chemicalId && qty > 0) {
+                            // Pick a real warehouse that has the stock, not blindly 'main'.
+                            const pickedLocation = await _resolveSellLocation({
+                                chemicalId: chem.chemicalId, quantity: qty,
+                                hintedLocation: chem.location, session: dbSession
+                            });
+                            // Stamp the chosen location on the order item so later
+                            // deduct/release knows where to go.
+                            chem.location = pickedLocation;
                             await reserveInventory({
                                 chemicalId: chem.chemicalId,
                                 quantity: qty,
-                                location: 'main',
+                                location: pickedLocation,
                                 orderId: order._id,
                                 orderNumber: `ORD-${order._id.toString().slice(-8).toUpperCase()}`,
                                 userId: req.user._id,
-                                notes: `Reserved for order - ${crop}`,
+                                notes: `Reserved for order - ${crop} (${pickedLocation})`,
                                 session: dbSession
                             });
 
@@ -7724,10 +7775,13 @@ app.put('/api/admin/orders/:orderId/status', authMiddleware, adminMiddleware, as
             try {
                 for (const chem of order.chemicals || []) {
                     if (chem.chemicalId && (chem.packagesNeeded || chem.qty) > 0) {
+                        // Release from whichever location the order was reserved
+                        // against — fall back to main if the order pre-dates the
+                        // location-stamping work.
                         await releaseInventory({
                             chemicalId: chem.chemicalId,
                             quantity: chem.packagesNeeded || chem.qty,
-                            location: 'main',
+                            location: chem.location || 'main',
                             orderId: order._id,
                             orderNumber: `ORD-${order._id.toString().slice(-8).toUpperCase()}`,
                             userId: req.user._id,
@@ -7815,7 +7869,7 @@ app.put('/api/admin/orders/bulk-status', authMiddleware, adminMiddleware, async 
                                 await releaseInventory({
                                     chemicalId: chem.chemicalId,
                                     quantity: chem.packagesNeeded || chem.qty,
-                                    location: 'main',
+                                    location: chem.location || 'main',
                                     orderId: order._id,
                                     orderNumber: `ORD-${order._id.toString().slice(-8).toUpperCase()}`,
                                     userId: req.user._id,
@@ -7894,7 +7948,7 @@ app.put('/api/admin/orders/:orderId/archive', authMiddleware, adminMiddleware, a
                         await releaseInventory({
                             chemicalId: chem.chemicalId,
                             quantity: chem.packagesNeeded || chem.qty,
-                            location: 'main',
+                            location: chem.location || 'main',
                             orderId: order._id,
                             orderNumber: `ORD-${order._id.toString().slice(-8).toUpperCase()}`,
                             userId: req.user._id,
@@ -13959,13 +14013,14 @@ app.put('/api/admin/chemical-orders/:id/status', authMiddleware, adminMiddleware
         if ((status === 'cancelled' || status === 'archived') &&
             oldStatus !== 'cancelled' && oldStatus !== 'archived') {
             try {
-                // Release all reserved inventory for this order
+                // Release all reserved inventory for this order from whatever
+                // location it was reserved against (stamped at reserve time).
                 for (const item of order.items || []) {
                     if (item.chemicalId && item.quantity > 0) {
                         await releaseInventory({
                             chemicalId: item.chemicalId,
                             quantity: item.quantity,
-                            location: order.pickupLocation || 'main',
+                            location: item.location || order.pickupLocation || 'main',
                             orderId: order._id,
                             orderNumber: order.orderNumber,
                             userId: req.user._id,
@@ -14058,7 +14113,7 @@ app.put('/api/chemical-orders/:id/archive', authMiddleware, adminMiddleware, asy
                         await releaseInventory({
                             chemicalId: item.chemicalId,
                             quantity: item.quantity,
-                            location: order.pickupLocation || 'main',
+                            location: item.location || order.pickupLocation || 'main',
                             orderId: order._id,
                             orderNumber: order.orderNumber,
                             userId: req.user._id,
@@ -15860,12 +15915,17 @@ app.post('/api/spray-programs/calculate', authMiddleware, async (req, res) => {
             // ALWAYS round UP to nearest package
             const packagesNeeded = Math.ceil(totalNeeded / packageSize);
 
-            // Check inventory
-            const inventory = await Inventory.findOne({
-                chemicalId: chemical._id,
-                location: 'main' // Default location
-            });
-            const onHandQuantity = inventory ? inventory.quantityAvailable : 0;
+            // Check inventory across ALL locations — self-serve orders aren't
+            // tied to a specific warehouse. We sum availability so the order
+            // can be built from stock in any one of the warehouses that has it
+            // (actual deduct at delivery time still picks a single location via
+            // _resolveSellLocation).
+            const inventoryRows = await Inventory.find({ chemicalId: chemical._id })
+                .select('quantityOnHand quantityReserved location');
+            const onHandQuantity = inventoryRows.reduce(
+                (sum, r) => sum + Math.max(0, (Number(r.quantityOnHand) || 0) - (Number(r.quantityReserved) || 0)),
+                0
+            );
 
             // Determine status. MAINCHEM imports land with no sellPrice
             // (status='pending' until admin enters pricing). Don't NaN the
@@ -19282,19 +19342,22 @@ app.post('/api/admin/invoices/:id/payment', authMiddleware, adminMiddleware, asy
                 const items = invoice.items || [];
                 for (const item of items) {
                     if (!item.chemicalId) continue;
-                    const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: 'main' });
+                    const qty = Number(item.quantity) || 0;
+                    // Audit finding D fix (2026-11-29): pick the real warehouse
+                    // the stock lives in, not always 'main'.
+                    const pickedLocation = await _resolveSellLocation({
+                        chemicalId: item.chemicalId, quantity: qty,
+                        hintedLocation: item.location
+                    });
+                    const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: pickedLocation });
                     if (inv) {
                         const prevQty = inv.quantityOnHand;
-                        const qty = Number(item.quantity) || 0;
-                        // Audit finding G fix (2026-11-29): surface oversells instead
-                        // of silently clamping at 0. Also release the reservation if
-                        // one exists (audit finding B).
                         if (prevQty < qty) {
-                            console.warn(`[OVERSELL] Invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at main`);
+                            console.warn(`[OVERSELL] Invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at ${pickedLocation}`);
                         }
                         const prevReserved = Number(inv.quantityReserved) || 0;
                         const releaseQty = Math.min(qty, prevReserved);
-                        inv.quantityOnHand = prevQty - qty;   // allow negative; caller sees warning
+                        inv.quantityOnHand = prevQty - qty;
                         inv.quantityReserved = prevReserved - releaseQty;
                         inv.quantityAvailable = inv.quantityOnHand - inv.quantityReserved;
                         inv.lastSoldDate = new Date();
@@ -19366,14 +19429,18 @@ app.post('/api/admin/invoices/:id/delivery', authMiddleware, adminMiddleware, as
                     if (order) {
                         for (const item of order.items) {
                             if (item.chemicalId) {
+                                const pickedLocation = await _resolveSellLocation({
+                                    chemicalId: item.chemicalId, quantity: item.quantity,
+                                    hintedLocation: item.location
+                                });
                                 await deductInventory({
                                     chemicalId: item.chemicalId,
                                     quantity: item.quantity,
-                                    location: 'main',
+                                    location: pickedLocation,
                                     orderId: order._id,
                                     orderNumber: order.orderNumber,
                                     userId: req.user._id,
-                                    notes: `Delivered - Invoice ${invoice.invoiceNumber}`
+                                    notes: `Delivered from ${pickedLocation} — Invoice ${invoice.invoiceNumber}`
                                 });
                             }
                         }
@@ -19385,12 +19452,16 @@ app.post('/api/admin/invoices/:id/delivery', authMiddleware, adminMiddleware, as
                     // Standalone invoice: deduct from invoice items directly
                     for (const item of (invoice.items || [])) {
                         if (item.chemicalId) {
-                            const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: 'main' });
+                            const qty = Number(item.quantity) || 0;
+                            const pickedLocation = await _resolveSellLocation({
+                                chemicalId: item.chemicalId, quantity: qty,
+                                hintedLocation: item.location
+                            });
+                            const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: pickedLocation });
                             if (inv) {
                                 const prevQty = inv.quantityOnHand;
-                                const qty = Number(item.quantity) || 0;
                                 if (prevQty < qty) {
-                                    console.warn(`[OVERSELL] Standalone invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at main`);
+                                    console.warn(`[OVERSELL] Standalone invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at ${pickedLocation}`);
                                 }
                                 const prevReserved = Number(inv.quantityReserved) || 0;
                                 const releaseQty = Math.min(qty, prevReserved);
@@ -19403,11 +19474,11 @@ app.post('/api/admin/invoices/:id/delivery', authMiddleware, adminMiddleware, as
                                 await new InventoryTransaction({
                                     inventoryId: inv._id, chemicalId: item.chemicalId,
                                     productName: item.productName, type: 'sale',
-                                    quantityChange: -(item.quantity || 0),
+                                    quantityChange: -qty,
                                     previousQuantity: prevQty, newQuantity: inv.quantityOnHand,
                                     referenceType: 'ChemicalOrder', referenceId: invoice._id,
-                                    referenceNumber: invoice.invoiceNumber, location: 'main',
-                                    notes: `Delivered to ${invoice.customerName} - ${invoice.invoiceNumber}`,
+                                    referenceNumber: invoice.invoiceNumber, location: pickedLocation,
+                                    notes: `Delivered from ${pickedLocation} to ${invoice.customerName} - ${invoice.invoiceNumber}`,
                                     createdBy: req.user._id
                                 }).save();
                             }
@@ -19451,14 +19522,18 @@ app.post('/api/orders/:id/confirm-delivery', authMiddleware, async (req, res) =>
                     if (order) {
                         for (const item of order.items) {
                             if (item.chemicalId) {
+                                const pickedLocation = await _resolveSellLocation({
+                                    chemicalId: item.chemicalId, quantity: item.quantity,
+                                    hintedLocation: item.location
+                                });
                                 await deductInventory({
                                     chemicalId: item.chemicalId,
                                     quantity: item.quantity,
-                                    location: 'main',
+                                    location: pickedLocation,
                                     orderId: order._id,
                                     orderNumber: order.orderNumber,
                                     userId: req.user._id,
-                                    notes: `Customer confirmed delivery - ${invoice.invoiceNumber}`
+                                    notes: `Customer confirmed delivery from ${pickedLocation} - ${invoice.invoiceNumber}`
                                 });
                             }
                         }
@@ -19469,12 +19544,16 @@ app.post('/api/orders/:id/confirm-delivery', authMiddleware, async (req, res) =>
                 } else {
                     for (const item of (invoice.items || [])) {
                         if (item.chemicalId) {
-                            const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: 'main' });
+                            const qty = Number(item.quantity) || 0;
+                            const pickedLocation = await _resolveSellLocation({
+                                chemicalId: item.chemicalId, quantity: qty,
+                                hintedLocation: item.location
+                            });
+                            const inv = await Inventory.findOne({ chemicalId: item.chemicalId, location: pickedLocation });
                             if (inv) {
                                 const prevQty = inv.quantityOnHand;
-                                const qty = Number(item.quantity) || 0;
                                 if (prevQty < qty) {
-                                    console.warn(`[OVERSELL] Invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at main`);
+                                    console.warn(`[OVERSELL] Invoice ${invoice.invoiceNumber} deducting ${qty} ${item.unit || ''} of ${item.productName} from ${prevQty} on hand at ${pickedLocation}`);
                                 }
                                 const prevReserved = Number(inv.quantityReserved) || 0;
                                 const releaseQty = Math.min(qty, prevReserved);
@@ -19487,11 +19566,11 @@ app.post('/api/orders/:id/confirm-delivery', authMiddleware, async (req, res) =>
                                 await new InventoryTransaction({
                                     inventoryId: inv._id, chemicalId: item.chemicalId,
                                     productName: item.productName, type: 'sale',
-                                    quantityChange: -(item.quantity || 0),
+                                    quantityChange: -qty,
                                     previousQuantity: prevQty, newQuantity: inv.quantityOnHand,
                                     referenceType: 'ChemicalOrder', referenceId: invoice._id,
-                                    referenceNumber: invoice.invoiceNumber, location: 'main',
-                                    notes: `Customer delivery confirmed - ${invoice.invoiceNumber}`,
+                                    referenceNumber: invoice.invoiceNumber, location: pickedLocation,
+                                    notes: `Customer delivery confirmed from ${pickedLocation} - ${invoice.invoiceNumber}`,
                                     createdBy: req.user._id
                                 }).save();
                             }
