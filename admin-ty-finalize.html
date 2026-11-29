@@ -114,10 +114,19 @@
 </head>
 <body>
     <div class="container">
+        <!-- Shared Ty workflow step-nav — keep in sync across all 4 pages -->
+        <nav style="background:#fff; border:1px solid #e5e7eb; border-radius:10px; padding:12px 16px; margin-bottom:16px; display:flex; align-items:center; gap:6px; flex-wrap:wrap; font-size:13px;">
+            <strong style="color:#059669; font-size:12px; text-transform:uppercase; letter-spacing:0.5px; margin-right:12px;">Ty Flash Sale Workflow</strong>
+            <a href="/admin-ty-invoice-match.html" style="padding:6px 12px; border-radius:999px; text-decoration:none; background:#f3f4f6; color:#374151;">1 · Reconcile</a>
+            <span style="color:#d1d5db;">→</span>
+            <a href="/admin-invoice-payment-match.html" style="padding:6px 12px; border-radius:999px; text-decoration:none; background:#f3f4f6; color:#374151;">2 · Bank Match</a>
+            <span style="color:#d1d5db;">→</span>
+            <a href="/admin-ty-finalize.html" style="padding:6px 12px; border-radius:999px; text-decoration:none; background:#059669; color:#fff; font-weight:600;">3 · Finalize</a>
+            <span style="margin-left:auto; font-size:12px;"><a href="/admin.html#flash-sale" style="color:#6b7280;">← Flash Sale admin</a></span>
+        </nav>
         <h1>⚡ Finalize Ty's Flash Sale Import</h1>
         <p class="lede">
             One click: compute 3-tier pricing from invoice COGS, match to catalog (create new where needed), add Ty's quantities to Otis warehouse inventory, set sale prices at 95% of retail, and turn sale mode ON.
-            <br><a href="/admin-ty-invoice-match.html">← Invoice reconciliation</a> · <a href="/admin.html#flash-sale">Flash Sale admin</a>
         </p>
 
         <div class="pricing-model">
