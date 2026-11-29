@@ -4440,6 +4440,73 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
         };
 
         // Core function to navigate to a tab by name
+        // ---------- Shared UI primitives (loading / error / empty) ----------
+        // Audit finding (2026-11-29): error states were terminal — 9 catch
+        // handlers rendered a bare "<div class=error>Error: ${msg}</div>"
+        // with no retry button and no recovery path. 9 others swallowed to
+        // console. These shared renderers give every loader a consistent
+        // spinner/error/empty treatment and a Retry button that calls the
+        // original fetch again.
+        function _escMsg(s) { return String(s || '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
+
+        // Render an inline loading state. Keeps vertical rhythm so cards
+        // don't collapse during fetch.
+        function renderLoading(container, message = 'Loading…') {
+            const el = typeof container === 'string' ? document.getElementById(container) : container;
+            if (!el) return;
+            el.innerHTML = `
+                <div style="display:flex; align-items:center; justify-content:center; gap:10px; padding:30px; color:#6b7280;">
+                    <div style="width:16px; height:16px; border:2px solid #e5e7eb; border-top-color:#059669; border-radius:50%; animation:__ap_spin 0.8s linear infinite;"></div>
+                    <span>${_escMsg(message)}</span>
+                </div>`;
+        }
+
+        // Render an error state with a Retry button. `retry` is an optional
+        // callback that re-fires the original fetch. Also accepts a custom
+        // `hint` string for context above the retry button.
+        function renderError(container, err, retry, hint) {
+            const el = typeof container === 'string' ? document.getElementById(container) : container;
+            if (!el) return;
+            const msg = _escMsg(err && err.message ? err.message : err);
+            const hintHtml = hint ? `<p style="color:#6b7280; font-size:13px; margin-top:4px;">${_escMsg(hint)}</p>` : '';
+            const retryBtn = retry
+                ? `<button class="btn btn-outline" style="margin-top:12px;" onclick="(${retry.toString()})()">Retry</button>`
+                : '';
+            el.innerHTML = `
+                <div style="padding:24px; text-align:center; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; color:#991b1b;">
+                    <strong>Could not load.</strong>
+                    <p style="margin-top:6px; font-size:14px;">${msg}</p>
+                    ${hintHtml}
+                    ${retryBtn}
+                </div>`;
+        }
+
+        // Render an empty-state with optional CTA. Used when a fetch
+        // succeeds but the list is empty.
+        function renderEmpty(container, title = 'Nothing to show', message = '', ctaLabel = '', onCta = null) {
+            const el = typeof container === 'string' ? document.getElementById(container) : container;
+            if (!el) return;
+            const ctaBtn = ctaLabel && onCta
+                ? `<button class="btn btn-primary" style="margin-top:14px;" onclick="(${onCta.toString()})()">${_escMsg(ctaLabel)}</button>`
+                : '';
+            el.innerHTML = `
+                <div style="padding:40px 20px; text-align:center; color:#6b7280;">
+                    <h3 style="color:#111827; font-weight:600; margin-bottom:6px;">${_escMsg(title)}</h3>
+                    ${message ? `<p>${_escMsg(message)}</p>` : ''}
+                    ${ctaBtn}
+                </div>`;
+        }
+
+        // Inject the spinner keyframes once.
+        (function(){
+            const id = '__ap_primitives_css';
+            if (document.getElementById(id)) return;
+            const s = document.createElement('style');
+            s.id = id;
+            s.textContent = '@keyframes __ap_spin { to { transform: rotate(360deg); } }';
+            document.head.appendChild(s);
+        })();
+
         function navigateToTab(tabName, updateHash = true) {
             if (!tabName) return;
 
@@ -6847,28 +6914,44 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
             }
         }
 
-        // Close modal on escape key
+        // ---------- Universal modal dismissal ----------
+        // Audit finding (2026-11-29): only 4 of ~28 modals responded to
+        // Escape or overlay-click. Users felt trapped in orderEditModal,
+        // invoiceModal, bidSheetModal, addInventoryModal, programEditorModal,
+        // etc. This single handler covers every `.modal-overlay` present and
+        // future — walks all visible overlays and (a) clicks their modal-close
+        // button if there is one, or (b) hides them via style.display = 'none'.
+        //
+        // Escape closes the TOP-MOST visible modal (preserves z-order).
+        // Overlay click closes only the clicked overlay (not nested ones).
+        function _visibleOverlays() {
+            return Array.from(document.querySelectorAll('.modal-overlay'))
+                .filter(el => {
+                    const s = window.getComputedStyle(el);
+                    return s.display !== 'none' && s.visibility !== 'hidden';
+                });
+        }
+        function _dismissOverlay(overlay) {
+            if (!overlay) return false;
+            const closeBtn = overlay.querySelector('.modal-close');
+            if (closeBtn) { closeBtn.click(); return true; }
+            overlay.style.display = 'none';
+            return true;
+        }
         document.addEventListener('keydown', function(e) {
-            if (e.key === 'Escape') {
-                closeCustomerModal();
-                closeAddCustomerModal();
-                closeAddProductModal();
-                closeAddLedgerModal();
-            }
+            if (e.key !== 'Escape') return;
+            const visible = _visibleOverlays();
+            if (!visible.length) return;
+            // Top-most = last in DOM order (CSS stacking).
+            _dismissOverlay(visible[visible.length - 1]);
         });
-
-        // Close modal on overlay click
-        document.getElementById('customerModal').addEventListener('click', function(e) {
-            if (e.target === this) closeCustomerModal();
-        });
-        document.getElementById('addProductModal').addEventListener('click', function(e) {
-            if (e.target === this) closeAddProductModal();
-        });
-        document.getElementById('addLedgerModal').addEventListener('click', function(e) {
-            if (e.target === this) closeAddLedgerModal();
-        });
-        document.getElementById('orderEditModal').addEventListener('click', function(e) {
-            if (e.target === this) closeOrderEditModal();
+        document.addEventListener('click', function(e) {
+            // Only react to clicks landing on the overlay itself, not its
+            // children — matches the existing `e.target === this` pattern.
+            if (!e.target.classList || !e.target.classList.contains('modal-overlay')) return;
+            // Skip if the overlay opts out with data-modal-persistent.
+            if (e.target.dataset && e.target.dataset.modalPersistent === 'true') return;
+            _dismissOverlay(e.target);
         });
 
         // ===== PRODUCTS TAB =====
@@ -11029,7 +11112,7 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
 
         async function loadBusinessProfile() {
             const container = document.getElementById('businessProfileContent');
-            container.innerHTML = '<div class="loading">Loading business profile…</div>';
+            renderLoading(container, 'Loading business profile…');
             try {
                 const headers = { 'Authorization': `Bearer ${token}` };
                 const [bRes, sRes] = await Promise.all([
@@ -11038,14 +11121,14 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
                 ]);
                 if (!bRes.ok) {
                     const errText = bRes.status === 403 ? 'Partner-level access required.' : `HTTP ${bRes.status}`;
-                    container.innerHTML = `<div class="error">Could not load business profile: ${escapeHtml(errText)}</div>`;
+                    renderError(container, errText, loadBusinessProfile);
                     return;
                 }
                 const data = await bRes.json();
                 const slotData = sRes.ok ? await sRes.json() : { slots: [] };
                 renderBusinessProfile(data, slotData.slots || []);
             } catch (err) {
-                container.innerHTML = `<div class="error">Error loading business profile: ${escapeHtml(err.message)}</div>`;
+                renderError(container, err, loadBusinessProfile);
             }
         }
 
@@ -11231,20 +11314,20 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
 
         async function loadDepositMatcher() {
             const container = document.getElementById('depositMatchContent');
-            container.innerHTML = '<div class="loading" style="padding: 40px; text-align: center;">Loading deposit matcher…</div>';
+            renderLoading(container, 'Loading deposit matcher…');
             try {
                 const res = await fetch(`${API_URL}/api/admin/deposit-match/proposals`, {
                     headers: { 'Authorization': `Bearer ${token}` }
                 });
                 if (!res.ok) {
                     const errText = res.status === 403 ? 'Partner-level access required.' : `HTTP ${res.status}`;
-                    container.innerHTML = `<div class="error">Could not load matcher: ${escapeHtml(errText)}</div>`;
+                    renderError(container, errText, loadDepositMatcher);
                     return;
                 }
                 const data = await res.json();
                 renderDepositMatcher(data);
             } catch (err) {
-                container.innerHTML = `<div class="error">Error: ${escapeHtml(err.message)}</div>`;
+                renderError(container, err, loadDepositMatcher);
             }
         }
 
@@ -11471,20 +11554,20 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
 
         async function loadReconciliationCenter() {
             const container = document.getElementById('reconciliationCenterContent');
-            container.innerHTML = '<div class="loading" style="padding: 40px; text-align: center;">Loading reconciliation…</div>';
+            renderLoading(container, 'Loading reconciliation…');
             try {
                 const res = await fetch(`${API_URL}/api/admin/reconciliation/center`, {
                     headers: { 'Authorization': `Bearer ${token}` }
                 });
                 if (!res.ok) {
                     const errText = res.status === 403 ? 'Partner-level access required.' : `HTTP ${res.status}`;
-                    container.innerHTML = `<div class="error">Could not load reconciliation: ${escapeHtml(errText)}</div>`;
+                    renderError(container, errText, loadReconciliationCenter);
                     return;
                 }
                 const data = await res.json();
                 renderReconciliationCenter(data);
             } catch (err) {
-                container.innerHTML = `<div class="error">Error: ${escapeHtml(err.message)}</div>`;
+                renderError(container, err, loadReconciliationCenter);
             }
         }
 
@@ -11581,20 +11664,20 @@ We're running an end-of-year flash sale on our full chemical inventory. Prices a
 
         async function loadChemicalLedger() {
             const container = document.getElementById('chemicalLedgerContent');
-            container.innerHTML = '<div class="loading" style="padding: 40px; text-align: center;">Loading chemical ledger…</div>';
+            renderLoading(container, 'Loading chemical ledger…');
             try {
                 const res = await fetch(`${API_URL}/api/admin/chemical-ledger/summary`, {
                     headers: { 'Authorization': `Bearer ${token}` }
                 });
                 if (!res.ok) {
                     const errText = res.status === 403 ? 'Partner-level access required.' : `HTTP ${res.status}`;
-                    container.innerHTML = `<div class="error">Could not load chemical ledger: ${escapeHtml(errText)}</div>`;
+                    renderError(container, errText, loadChemicalLedger);
                     return;
                 }
                 const data = await res.json();
                 renderChemicalLedger(data);
             } catch (err) {
-                container.innerHTML = `<div class="error">Error: ${escapeHtml(err.message)}</div>`;
+                renderError(container, err, loadChemicalLedger);
             }
         }
 
